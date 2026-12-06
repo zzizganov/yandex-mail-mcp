@@ -1,0 +1,9 @@
+.git
+.local-git
+.agents
+.aws
+.codex
+.venv
+.env
+secrets
+**/__pycache__

@@ -1,0 +1,39 @@
+name: yandex-mail-mcp
+services:
+  mcp:
+    image: ${MCP_IMAGE:?Set a verified immutable image reference}
+    environment:
+      MCP_RESOURCE: ${MCP_RESOURCE:?}
+      OIDC_ISSUER: ${OIDC_ISSUER:?}
+      OIDC_JWKS: ${OIDC_JWKS:?}
+      OIDC_SUBJECT: ${OIDC_SUBJECT:?}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?}
+      MAIL_LOGIN: ${MAIL_LOGIN:?}
+    secrets:
+      - mail_password
+    ports:
+      - "127.0.0.1:${MCP_LOCAL_PORT:-18783}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 40s
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+secrets:
+  mail_password:
+    file: ${MAIL_PASSWORD_FILE:?}
