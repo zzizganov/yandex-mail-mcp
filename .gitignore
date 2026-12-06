@@ -9,4 +9,5 @@ secrets/
 *.sqlite*
 
 *.pem
+!deploy/release-public.pem
 github-token

@@ -84,3 +84,46 @@ def test_auth_and_discovery(client):
     metadata = client.get("/.well-known/oauth-protected-resource/mcp")
     assert metadata.status_code == 200
     assert metadata.json()["resource"] == RESOURCE
+
+
+def test_verifier_checks_signed_claims(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    import anyio
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    issuer = "https://id.example.test/"
+    verifier = Verifier(issuer, RESOURCE, issuer + "jwks", "owner", "test-client")
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(
+        verifier.keys,
+        "get_signing_key_from_jwt",
+        lambda token: SimpleNamespace(key=key.public_key()),
+    )
+    now = int(datetime.now(UTC).timestamp())
+    signed_claims = {
+        "iss": issuer,
+        "aud": RESOURCE,
+        "sub": "owner",
+        "client_id": "test-client",
+        "scope": "mail.read",
+        "iat": now,
+        "exp": now + 60,
+    }
+
+    def encode(overrides, typ="at+jwt"):
+        return jwt.encode(
+            signed_claims | overrides, key, algorithm="RS256", headers={"typ": typ}
+        )
+
+    assert anyio.run(verifier.verify_token, encode({})) is not None
+    for invalid in (
+        encode({"aud": issuer}),
+        encode({"sub": "other"}),
+        encode({"client_id": "other"}),
+        encode({"exp": now - 1}),
+        encode({}, typ="JWT"),
+    ):
+        assert anyio.run(verifier.verify_token, invalid) is None
