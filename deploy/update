@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-cd /opt/homeserver/compose/yandex-mail-mcp
+cd "${MCP_DEPLOY_DIR:-/opt/homeserver/compose/yandex-mail-mcp}"
 repo=zzizganov/yandex-mail-mcp
 action=${1:-update}
 mkdir -p state/releases state/failed
