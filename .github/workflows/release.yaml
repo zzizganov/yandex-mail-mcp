@@ -1,0 +1,108 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag to rebuild
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071
+        id: release
+        with:
+          release-type: simple
+  publish:
+    needs: release
+    if: always() && (needs.release.outputs.tag != '' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ needs.release.outputs.tag || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate release
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets |
+            jq -e '(.isDraft or .isPrerelease or any(.assets[]; .name == "deploy.json")) | not'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify commit belongs to main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: 0.13.13
+          python-version: "3.14"
+      - run: |
+          uv sync --locked
+          uv run --locked ruff check src tests
+          uv run --locked ruff format --check src tests
+          uv run --locked mypy src
+          uv run --locked pytest
+          uv export --locked --no-dev --no-hashes --output-file "$RUNNER_TEMP/requirements.txt"
+          uv run --locked pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/requirements.txt"
+          docker compose --env-file .env.example config --quiet
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build and publish candidate by version
+        id: image
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --push --provenance=mode=max --sbom=true \
+            --tag "$image:$TAG" --metadata-file "$RUNNER_TEMP/build.json" .
+          digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/build.json")"
+          printf 'reference=%s@%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image.outputs.reference }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+      - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image.outputs.reference }}
+          format: cyclonedx
+          output: sbom.cdx.json
+      - name: Sign provenance and publish deployable release metadata
+        env:
+          IMAGE: ${{ steps.image.outputs.reference }}
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          jq -n --arg version "$TAG" --arg image "$IMAGE" --arg commit "$(git rev-parse HEAD)" \
+            --arg repository "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+            --arg compose "$(sha256sum compose.yaml | cut -d' ' -f1)" \
+            --arg sbom "$(sha256sum sbom.cdx.json | cut -d' ' -f1)" \
+            '{schema:1,version:$version,image:$image,commit:$commit,repository:$repository,run:$run,compose_sha256:$compose,sbom_sha256:$sbom}' > deploy.json
+          openssl dgst -sha256 -sign "$key" -out deploy.sig deploy.json
+          gh release upload "$TAG" compose.yaml sbom.cdx.json deploy.sig --clobber
+          gh release upload "$TAG" deploy.json

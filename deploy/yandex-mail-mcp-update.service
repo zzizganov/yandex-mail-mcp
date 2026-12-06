@@ -1,0 +1,17 @@
+[Unit]
+Description=Deploy a signed Yandex Mail MCP release
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/homeserver/compose/yandex-mail-mcp/deployment.env
+ExecStart=/opt/homeserver/compose/yandex-mail-mcp/update
+TimeoutStartSec=10min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/homeserver/compose/yandex-mail-mcp/state

@@ -7,3 +7,6 @@ __pycache__/
 .env
 secrets/
 *.sqlite*
+
+*.pem
+github-token

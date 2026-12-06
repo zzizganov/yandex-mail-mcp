@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+cd /opt/homeserver/compose/yandex-mail-mcp
+repo=zzizganov/yandex-mail-mcp
+action=${1:-update}
+mkdir -p state/releases state/failed
+exec 9>state/lock
+flock -n 9
+
+current="$(cat state/current 2>/dev/null || true)"
+previous="$(cat state/previous 2>/dev/null || true)"
+release_dir() { printf 'state/releases/%s' "$1"; }
+
+verify() {
+  local version=$1 dir=$2 expected actual
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  openssl dgst -sha256 -verify release-public.pem -signature "$dir/deploy.sig" "$dir/deploy.json" || return 1
+  jq -e --arg version "$version" --arg repo "$repo" '
+    .schema == 1 and .version == $version and .repository == $repo and
+    (.image | test("^ghcr.io/zzizganov/yandex-mail-mcp@sha256:[0-9a-f]{64}$")) and
+    (.commit | test("^[0-9a-f]{40}$"))
+  ' "$dir/deploy.json" >/dev/null || return 1
+  expected="$(jq -er .compose_sha256 "$dir/deploy.json")" || return 1
+  actual="$(sha256sum "$dir/compose.yaml" | cut -d' ' -f1)" || return 1
+  [[ "$actual" == "$expected" ]]
+}
+
+compose() {
+  local dir=$1
+  shift
+  MCP_IMAGE="$(jq -er .image "$dir/deploy.json")" docker compose \
+    --project-directory "$PWD" --env-file .env -f "$dir/compose.yaml" "$@"
+}
+
+smoke() {
+  local code
+  curl --fail --silent --show-error --max-time 5 "$MCP_SMOKE_URL/readyz" >/dev/null &&
+    code="$(curl --silent --show-error --max-time 5 -H "Host: $MCP_SMOKE_HOST" \
+      -o /dev/null -w '%{http_code}' "$MCP_SMOKE_URL/mcp")" &&
+    [[ "$code" == 401 ]]
+}
+
+activate() {
+  local dir
+  dir="$(release_dir "$1")"
+  verify "$1" "$dir" && compose "$dir" config --quiet &&
+    compose "$dir" pull && compose "$dir" up --detach --wait --wait-timeout 120 && smoke
+}
+
+write_state() {
+  printf '%s\n' "$2" > "state/$1.tmp"
+  mv -f "state/$1.tmp" "state/$1"
+}
+
+record() {
+  printf '%s %s\n' "$(date -Is)" "$*" >> state/history
+}
+
+if [[ "$action" == status ]]; then
+  printf 'current=%s previous=%s\n' "$current" "$previous"
+  tail -n 15 state/history 2>/dev/null || true
+  exit
+fi
+
+: "${MCP_SMOKE_URL:?Set loopback smoke-test URL}"
+: "${MCP_SMOKE_HOST:?Set canonical MCP host}"
+
+if [[ -f state/pending ]]; then
+  pending="$(cat state/pending)"
+  pending_dir="$(release_dir "$pending")"
+  verify "$pending" "$pending_dir"
+  if [[ -n "$current" ]]; then
+    activate "$current"
+  else
+    compose "$pending_dir" down
+  fi
+  if [[ "$pending" != "$current" ]]; then
+    touch "state/failed/$pending"
+  fi
+  record "recovered interrupted deployment $pending"
+  rm -f state/pending
+fi
+
+case "$action" in
+  rollback)
+    target=${2:-$previous}
+    [[ -n "$target" ]]
+    verify "$target" "$(release_dir "$target")"
+    ;;
+  update|retry)
+    read -r GH_TOKEN < github-token
+    export GH_TOKEN
+    target="$(gh api --paginate "repos/$repo/releases?per_page=50" --jq '
+      .[] | select((.draft or .prerelease) | not)
+      | select(any(.assets[]; .name == "deploy.json"))
+      | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+    ' | sort -V | tail -n 1)"
+    [[ -n "$target" && "$target" != "$current" ]] || exit 0
+    if [[ -n "$current" && "$(printf '%s\n' "$current" "$target" | sort -V | tail -n1)" != "$target" ]]; then
+      exit 0
+    fi
+    [[ "$action" == retry || ! -e "state/failed/$target" ]] || exit 0
+    dir="$(release_dir "$target")"
+    mkdir -p "$dir"
+    gh release download "$target" --repo "$repo" --dir "$dir" --clobber \
+      --pattern deploy.json --pattern deploy.sig --pattern compose.yaml
+    verify "$target" "$dir"
+    ;;
+  *) printf 'usage: %s {status|update|retry|rollback [version]}\n' "$0" >&2; exit 2 ;;
+esac
+
+write_state pending "$target"
+if activate "$target"; then
+  write_state previous "$current"
+  write_state current "$target"
+  rm -f state/pending "state/failed/$target"
+  if [[ "$action" == rollback && -n "$current" && "$target" != "$current" ]]; then
+    touch "state/failed/$current"
+  fi
+  record "deployed $target (previous: ${current:-none})"
+else
+  touch "state/failed/$target"
+  record "deployment failed: $target"
+  if [[ -n "$current" ]]; then
+    activate "$current"
+    record "rolled back to $current"
+  else
+    compose "$(release_dir "$target")" down
+  fi
+  rm -f state/pending
+  exit 1
+fi

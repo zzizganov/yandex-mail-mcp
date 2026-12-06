@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for Yandex Mail MCP releases every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Unit=yandex-mail-mcp-update.service
+
+[Install]
+WantedBy=timers.target
